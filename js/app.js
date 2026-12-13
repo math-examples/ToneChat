@@ -1,634 +1,364 @@
-/*
- * ToneChat application logic (prototype)
- *
- * Responsibilities: screen switching, session state, serialised transmissions
- * (ACK waits and retries), incoming frame handling, and status messages.
- * Message text lives only in memory for the current page session.
- */
 (function () {
   'use strict';
 
   var NS = window.ToneChat;
+  var P = NS.protocol;
+  var A = NS.audio;
+  var T = NS.i18n.t;
 
-  function $(id) {
-    return document.getElementById(id);
+  var MAX_ATTEMPTS = 3;
+  var ACK_TIMEOUT_MS = 3500;
+  var NAME_MAX_BYTES = 24;
+
+  function $(id) { return document.getElementById(id); }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
-
-  function showFatal(message) {
-    var box = $('welcome-notice');
-    if (box) {
-      box.textContent = message;
-      box.className = 'notice notice--error';
-      box.hidden = false;
-    }
-    var button = $('connect-btn');
-    if (button) {
-      button.disabled = true;
-    }
-  }
-
-  if (!NS || !NS.Protocol || !NS.Audio) {
-    showFatal('ToneChat could not load its scripts. Check that js/protocol.js and js/audio.js sit next to index.html.');
-    return;
-  }
-
-  var P = NS.Protocol;
-  var A = NS.Audio;
-
-  var GUARD_MS = 350;
-  var BACKOFF_MIN_MS = 400;
-  var BACKOFF_RANGE_MS = 600;
-  var NOTICE_MS = 4500;
-  var ERROR_NOTICE_MS = 9000;
-  var DECODE_HOLD_MS = 2500;
-  var DECODE_NOTICE_GAP_MS = 6000;
 
   var els = {
-    welcome: $('screen-welcome'),
-    chat: $('screen-chat'),
-    form: $('connect-form'),
-    name: $('display-name'),
+    nameForm: $('name-form'),
+    nameInput: $('name-input'),
     connectBtn: $('connect-btn'),
-    welcomeNotice: $('welcome-notice'),
-    partner: $('partner-name'),
-    pill: $('status-pill'),
+    allowMic: $('allow-mic'),
+    permBack: $('perm-back'),
+    leave: $('leave-btn'),
+    peerName: $('peer-name'),
+    pill: $('pill'),
     notice: $('notice'),
-    list: $('message-list'),
+    retry: $('retry-connect'),
+    empty: $('empty'),
+    messages: $('messages'),
+    composerForm: $('composer-form'),
     composer: $('composer'),
-    input: $('composer-input'),
-    byteCount: $('byte-count'),
+    counter: $('counter'),
     sendBtn: $('send-btn'),
-    listenBtn: $('listen-btn'),
-    resetBtn: $('reset-btn')
+    permNotice: null
   };
 
-  var STATUS_TEXT = {
-    idle: 'Not connected',
-    connecting: 'Connecting…',
-    listening: 'Listening',
-    connected: 'Connected',
-    sending: 'Sending…',
-    retrying: 'Retrying…',
-    delivered: 'Delivered',
-    failed: 'Failed, try again',
-    decoding: 'Couldn’t read that sound',
-    stopped: 'Listening stopped'
-  };
-
-  var session = {
-    active: false,
+  var state = {
+    name: '',
+    peer: '',
     connected: false,
-    partnerName: '',
-    myName: '',
-    outSeq: 0,
-    lastInSeq: 0,
-    pendingSends: 0
+    busy: false,
+    sendSeq: 0,
+    recvSeq: null,
+    messages: [],
+    nextId: 1,
+    pendingAck: null,
+    pill: 'connecting',
+    pillTimer: null,
+    noticeTimer: null
   };
 
-  var messages = [];
-  var nextMessageId = 1;
-  var pendingAck = null;
-  var queue = Promise.resolve();
-  var statusKind = 'idle';
-  var decodeTimer = null;
-  var noticeTimer = null;
-  var welcomeNoticeTimer = null;
-  var lastDecodeNoticeAt = 0;
-
-  var listener = A.createListener({
-    onFrame: handleFrame,
-    onDecodeError: handleDecodeError
-  });
-
-  function delay(ms) {
-    return new Promise(function (resolve) {
-      setTimeout(resolve, ms);
+  function showScreen(name) {
+    ['welcome', 'permission', 'chat'].forEach(function (n) {
+      $('screen-' + n).hidden = (n !== name);
     });
   }
 
-  /* ---------- Status, notices, and messages ---------- */
-
-  function setStatus(kind, attempt) {
-    statusKind = kind;
-    var text = STATUS_TEXT[kind] || kind;
-    if (kind === 'retrying' && attempt) {
-      text = 'Retrying (' + attempt + ' of ' + P.MAX_ATTEMPTS + ')…';
-    }
-    els.pill.textContent = text;
-    els.pill.setAttribute('data-state', kind);
-  }
-
-  function restoreStatus() {
-    if (!session.active) {
-      setStatus('idle');
-    } else if (!listener.isRunning()) {
-      setStatus('stopped');
-    } else {
-      setStatus(session.connected ? 'connected' : 'listening');
-    }
-  }
-
-  function showNotice(message, tone, holdMs) {
-    els.notice.textContent = message;
-    els.notice.className = 'notice notice--' + (tone || 'info');
+  function showNotice(text) {
+    els.notice.textContent = text;
     els.notice.hidden = false;
-    clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(function () {
-      els.notice.hidden = true;
-    }, holdMs || NOTICE_MS);
+    clearTimeout(state.noticeTimer);
+    state.noticeTimer = setTimeout(function () { els.notice.hidden = true; }, 5000);
   }
 
-  function showWelcomeNotice(message, tone) {
-    els.welcomeNotice.textContent = message;
-    els.welcomeNotice.className = 'notice notice--' + (tone || 'info');
-    els.welcomeNotice.hidden = false;
-    clearTimeout(welcomeNoticeTimer);
-    if (tone !== 'error') {
-      welcomeNoticeTimer = setTimeout(function () {
-        els.welcomeNotice.hidden = true;
-      }, NOTICE_MS);
-    }
+  function hideNotice() {
+    clearTimeout(state.noticeTimer);
+    els.notice.hidden = true;
   }
 
-  function messageForError(err) {
-    switch (err && err.code) {
-      case 'denied':
-        return 'Microphone access is blocked. Allow the microphone for this site in your browser settings, then reload the page.';
-      case 'insecure':
-        return 'Microphone access needs HTTPS or localhost. Open ToneChat from a secure address, not a file path or plain http:// address.';
-      case 'unsupported':
-        return 'This browser doesn’t support the audio features ToneChat needs. Try the latest Safari on iPhone or Chrome on Android.';
-      case 'nomic':
-        return 'No microphone could be opened. Check that another app isn’t using it.';
-      default:
-        return 'Something went wrong while starting the microphone. Please try again.';
+  function renderPill() {
+    els.pill.textContent = T('pill_' + state.pill);
+    els.pill.setAttribute('data-state', state.pill);
+  }
+
+  function setPill(key) {
+    state.pill = key;
+    clearTimeout(state.pillTimer);
+    renderPill();
+    if ((key === 'delivered' || key === 'failed') && state.connected) {
+      state.pillTimer = setTimeout(function () { setPill('listening'); }, 2500);
     }
   }
 
-  function reportError(err) {
-    var message = messageForError(err);
-    if (session.active) {
-      showNotice(message, 'error', ERROR_NOTICE_MS);
-    } else {
-      showWelcomeNotice(message, 'error');
-    }
+  function renderPeer() {
+    els.peerName.textContent = state.peer || '';
   }
 
-  function metaText(message) {
-    if (message.from === 'them') {
-      return session.partnerName || 'Partner';
-    }
-    switch (message.status) {
-      case 'sending':
-        return 'Sending…';
-      case 'retrying':
-        return 'Retrying…';
-      case 'delivered':
-        return 'Delivered';
-      case 'failed':
-        return 'Not delivered';
-      default:
-        return '';
-    }
+  function statusText(m) {
+    if (m.status === 'sending') return T('statusSending');
+    if (m.status === 'retrying') return T('statusRetrying', { n: m.attempt, max: MAX_ATTEMPTS });
+    if (m.status === 'delivered') return T('statusDelivered');
+    if (m.status === 'failed') return T('statusFailed');
+    return '';
   }
 
   function renderMessages() {
-    var list = els.list;
+    var list = els.messages;
     list.textContent = '';
-    if (messages.length === 0) {
-      var empty = document.createElement('p');
-      empty.className = 'messages__empty';
-      empty.textContent = 'No messages yet. Once you’re connected, write something short and tap Send by sound.';
-      list.appendChild(empty);
-      return;
-    }
-    messages.forEach(function (message) {
-      var row = document.createElement('div');
-      row.className = 'bubble-row bubble-row--' + (message.from === 'me' ? 'me' : 'them');
+    els.empty.hidden = state.messages.length > 0;
+
+    state.messages.forEach(function (m) {
+      var li = document.createElement('li');
+      li.className = 'bubble-row ' + m.dir;
 
       var bubble = document.createElement('div');
-      bubble.className = 'bubble bubble--' + (message.from === 'me' ? 'me' : 'them');
+      bubble.className = 'bubble';
+      bubble.textContent = m.text;
+      li.appendChild(bubble);
 
-      var text = document.createElement('p');
-      text.className = 'bubble__text';
-      text.textContent = message.text;
+      if (m.dir === 'out') {
+        var meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.setAttribute('data-status', m.status);
+        meta.textContent = statusText(m);
+        li.appendChild(meta);
 
-      var meta = document.createElement('p');
-      meta.className = 'bubble__meta';
-      meta.textContent = metaText(message);
-
-      bubble.appendChild(text);
-      bubble.appendChild(meta);
-      row.appendChild(bubble);
-      list.appendChild(row);
+        if (m.status === 'failed') {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'chip-btn';
+          btn.textContent = T('resend');
+          btn.addEventListener('click', function () { dispatch(m.text); });
+          li.appendChild(btn);
+        }
+      }
+      list.appendChild(li);
     });
+
     list.scrollTop = list.scrollHeight;
   }
 
-  function addMessage(from, text, status) {
-    var message = { id: nextMessageId++, from: from, text: text, status: status };
-    messages.push(message);
+  function addMessage(dir, text) {
+    var m = {
+      id: state.nextId++,
+      dir: dir,
+      text: text,
+      status: dir === 'in' ? 'received' : 'sending',
+      attempt: 1
+    };
+    state.messages.push(m);
     renderMessages();
-    return message;
-  }
-
-  function updateMessage(message, status) {
-    message.status = status;
-    renderMessages();
-  }
-
-  function byteCountText() {
-    return P.byteLength(els.input.value) + ' / ' + P.MAX_PAYLOAD + ' bytes';
-  }
-
-  function enforceLimit() {
-    var value = els.input.value;
-    var changed = false;
-    while (P.byteLength(value) > P.MAX_PAYLOAD) {
-      value = Array.from(value).slice(0, -1).join('');
-      changed = true;
-    }
-    if (changed) {
-      els.input.value = value;
-    }
+    return m;
   }
 
   function updateComposer() {
-    var bytes = P.byteLength(els.input.value);
-    els.byteCount.textContent = byteCountText();
-    els.byteCount.className = bytes >= P.MAX_PAYLOAD ? 'over' : '';
-    els.sendBtn.disabled =
-      !session.connected ||
-      !listener.isRunning() ||
-      session.pendingSends > 0 ||
-      els.input.value.trim().length === 0;
-    els.listenBtn.disabled = session.pendingSends > 0;
-    els.resetBtn.disabled = session.pendingSends > 0;
+    var value = els.composer.value;
+    var left = P.MAX_PAYLOAD - P.encodeText(value).length;
+    els.counter.textContent = T('bytesLeft', { n: left });
+    els.counter.setAttribute('data-over', left < 0 ? 'true' : 'false');
+    els.sendBtn.disabled = state.busy || !state.connected || value.trim() === '' || left < 0;
   }
 
-  function showChat() {
-    els.welcome.hidden = true;
-    els.chat.hidden = false;
-    window.scrollTo(0, 0);
-  }
+  // Sends a frame and waits for a matching ACK, retrying up to MAX_ATTEMPTS times.
+  // Resolves with the ACK frame, or null if every attempt failed.
+  function sendReliable(type, seq, payload, onAttempt) {
+    var attempt = 1;
 
-  function showWelcome() {
-    els.chat.hidden = true;
-    els.welcome.hidden = false;
-    window.scrollTo(0, 0);
-  }
+    function once() {
+      if (onAttempt) onAttempt(attempt);
 
-  /* ---------- Serialised transmissions and ACK handling ---------- */
-
-  function enqueue(job) {
-    var next = queue.then(job).catch(function () {});
-    queue = next;
-    return next;
-  }
-
-  function awaitAck(seq) {
-    return new Promise(function (resolve) {
-      var timer = setTimeout(function () {
-        if (pendingAck && pendingAck.seq === seq) {
-          pendingAck = null;
-        }
-        resolve(null);
-      }, P.ACK_TIMEOUT_MS);
-      pendingAck = {
-        seq: seq,
-        done: function (payload) {
-          clearTimeout(timer);
-          pendingAck = null;
-          resolve({ payload: payload });
-        }
-      };
-    });
-  }
-
-  /* Plays one frame. The listener is paused during playback so we don't hear ourselves. */
-  async function playFrame(type, seq, payload, afterPlay) {
-    listener.pause();
-    try {
-      await A.playSymbols(P.buildTransmission(type, seq, payload));
-      if (afterPlay) {
-        afterPlay();
-      }
-    } finally {
-      await delay(GUARD_MS);
-      listener.resume();
-    }
-  }
-
-  async function sendReliable(type, seq, payload, onAttempt) {
-    for (var attempt = 1; attempt <= P.MAX_ATTEMPTS; attempt++) {
-      if (onAttempt) {
-        onAttempt(attempt);
-      }
-      var ackWait = null;
-      try {
-        await playFrame(type, seq, payload, function () {
-          ackWait = awaitAck(seq);
-        });
-      } catch (err) {
-        return { ok: false, reason: 'audio' };
-      }
-      var ack = ackWait ? await ackWait : null;
-      if (ack) {
-        return { ok: true, payload: ack.payload };
-      }
-      if (attempt < P.MAX_ATTEMPTS) {
-        await delay(BACKOFF_MIN_MS + Math.random() * BACKOFF_RANGE_MS);
-      }
-    }
-    return { ok: false, reason: 'no-ack' };
-  }
-
-  function queueAck(seq, payload) {
-    enqueue(function () {
-      return playFrame(P.TYPE_ACK, seq, payload).catch(function () {});
-    });
-  }
-
-  function nextSeq() {
-    session.outSeq = (session.outSeq % 255) + 1;
-    return session.outSeq;
-  }
-
-  /* ---------- Incoming frames ---------- */
-
-  function setPartner(name) {
-    var clean = String(name || '').trim().slice(0, P.MAX_NAME) || 'Partner';
-    var first = !session.connected;
-    session.connected = true;
-    session.partnerName = clean;
-    els.partner.textContent = clean;
-    if (first) {
-      showNotice('Connected with ' + clean + '. Write a short message and tap Send by sound.', 'success', NOTICE_MS);
-    }
-    if (session.pendingSends === 0) {
-      restoreStatus();
-    }
-    renderMessages();
-    updateComposer();
-  }
-
-  function handleFrame(frame) {
-    if (!session.active) {
-      return;
-    }
-
-    if (frame.type === P.TYPE_ACK) {
-      if (frame.seq === 0 && frame.payload.length > 0) {
-        setPartner(P.decodeText(frame.payload));
-      }
-      if (pendingAck && pendingAck.seq === frame.seq) {
-        pendingAck.done(frame.payload);
-      }
-      return;
-    }
-
-    if (frame.type === P.TYPE_HELLO) {
-      setPartner(P.decodeText(frame.payload));
-      queueAck(0, P.encodeText(session.myName));
-      return;
-    }
-
-    if (frame.type === P.TYPE_DATA) {
-      if (!session.connected) {
-        setPartner('');
-      }
-      // A repeated sequence number means our ACK was lost: acknowledge again, show nothing new.
-      if (frame.seq !== session.lastInSeq) {
-        session.lastInSeq = frame.seq;
-        addMessage('them', P.decodeText(frame.payload), 'received');
-        showNotice('New message from ' + session.partnerName + '.', 'info', 3000);
-      }
-      queueAck(frame.seq, new Uint8Array(0));
-    }
-  }
-
-  function handleDecodeError(reason) {
-    if (!session.active || session.pendingSends > 0) {
-      return;
-    }
-    setStatus('decoding');
-    clearTimeout(decodeTimer);
-    decodeTimer = setTimeout(function () {
-      if (session.pendingSends === 0) {
-        restoreStatus();
-      }
-    }, DECODE_HOLD_MS);
-
-    var now = Date.now();
-    if (now - lastDecodeNoticeAt > DECODE_NOTICE_GAP_MS) {
-      lastDecodeNoticeAt = now;
-      var hint = reason === 'checksum'
-        ? 'A sound arrived but failed its checksum. Move the phones closer and reduce background noise.'
-        : 'Couldn’t read a sound. Keep the phones close together and reduce background noise.';
-      showNotice(hint, 'info', NOTICE_MS);
-    }
-  }
-
-  /* ---------- Connect, send, and listening controls ---------- */
-
-  async function startSession(name) {
-    try {
-      await listener.start();
-    } catch (err) {
-      els.connectBtn.disabled = false;
-      showWelcomeNotice(messageForError(err), 'error');
-      return;
-    }
-
-    session.active = true;
-    session.connected = false;
-    session.partnerName = '';
-    session.myName = name;
-    session.outSeq = 0;
-    session.lastInSeq = 0;
-    els.partner.textContent = 'Waiting for a partner';
-    els.connectBtn.disabled = false;
-    hideWelcomeNoticeNow();
-    showChat();
-    setStatus('connecting');
-    showNotice('Tap Connect on the other phone too. Hold the phones 10 to 30 cm apart.', 'info', ERROR_NOTICE_MS);
-    renderMessages();
-    updateComposer();
-
-    var result = await enqueue(function () {
-      return sendReliable(P.TYPE_HELLO, 0, P.encodeText(name));
-    });
-
-    if (!session.connected) {
-      restoreStatus();
-      if (listener.isRunning()) {
-        showNotice('No partner yet. Tap Connect on the other phone. ToneChat keeps listening here.', 'info', ERROR_NOTICE_MS);
-      }
-    }
-    return result;
-  }
-
-  function hideWelcomeNoticeNow() {
-    clearTimeout(welcomeNoticeTimer);
-    els.welcomeNotice.hidden = true;
-  }
-
-  function onConnectSubmit(event) {
-    event.preventDefault();
-    if (session.active) {
-      return;
-    }
-    var name = els.name.value.trim();
-    var problem = P.validateName(name);
-    if (problem) {
-      showWelcomeNotice(problem, 'error');
-      els.name.focus();
-      return;
-    }
-    if (!A.isSupported()) {
-      showWelcomeNotice('This browser doesn’t support the audio features ToneChat needs. Try the latest Safari on iPhone or Chrome on Android.', 'error');
-      return;
-    }
-    if (!window.isSecureContext) {
-      showWelcomeNotice(messageForError({ code: 'insecure' }), 'error');
-      return;
-    }
-    // startSession is called synchronously so the AudioContext is created inside this user gesture.
-    els.connectBtn.disabled = true;
-    showWelcomeNotice('Asking for microphone access…', 'info');
-    startSession(name);
-  }
-
-  function onSendSubmit(event) {
-    event.preventDefault();
-    if (els.sendBtn.disabled) {
-      return;
-    }
-    var text = els.input.value.trim();
-    if (!text) {
-      return;
-    }
-    var bytes = P.encodeText(text);
-    if (bytes.length > P.MAX_PAYLOAD) {
-      showNotice('That message is too long for one sound burst. Shorten it to ' + P.MAX_PAYLOAD + ' bytes.', 'error', ERROR_NOTICE_MS);
-      return;
-    }
-
-    var seq = nextSeq();
-    var message = addMessage('me', text, 'sending');
-    els.input.value = '';
-    session.pendingSends++;
-    setStatus('sending');
-    updateComposer();
-
-    enqueue(async function () {
-      var result = await sendReliable(P.TYPE_DATA, seq, bytes, function (attempt) {
-        if (attempt === 1) {
-          setStatus('sending');
-        } else {
-          updateMessage(message, 'retrying');
-          setStatus('retrying', attempt);
-        }
+      var ackPromise = new Promise(function (resolve) {
+        state.pendingAck = { seq: seq, resolve: resolve };
       });
 
-      session.pendingSends--;
-      if (result.ok) {
-        updateMessage(message, 'delivered');
-        setStatus('delivered');
+      return A.send(P.encodeFrame(type, seq, payload)).then(function () {
+        return Promise.race([
+          ackPromise,
+          sleep(ACK_TIMEOUT_MS).then(function () { return null; })
+        ]);
+      }, function () {
+        return null;
+      }).then(function (ack) {
+        state.pendingAck = null;
+        if (ack) return ack;
+        if (attempt >= MAX_ATTEMPTS) return null;
+        attempt += 1;
+        return sleep(400 + Math.random() * 800).then(once);
+      });
+    }
+
+    return once();
+  }
+
+  function replyAck(seq, payload) {
+    A.send(P.encodeFrame(P.TYPE.ACK, seq, payload || new Uint8Array(0))).catch(function () {});
+  }
+
+  function connect() {
+    state.connected = false;
+    els.retry.hidden = true;
+    hideNotice();
+    setPill('connecting');
+    state.sendSeq = 0;
+    state.recvSeq = null;
+
+    return sendReliable(P.TYPE.HELLO, 0, P.encodeText(state.name), null).then(function (ack) {
+      if (ack) {
+        state.connected = true;
+        state.peer = P.decodeText(ack.payload) || T('peerDefault');
+        renderPeer();
+        setPill('listening');
+      } else if (state.connected) {
+        setPill('listening');
       } else {
-        updateMessage(message, 'failed');
-        setStatus('failed');
-        if (!els.input.value) {
-          els.input.value = text;
-          enforceLimit();
-        }
-        showNotice(
-          result.reason === 'audio'
-            ? 'Couldn’t play the sound. Check the volume and the ringer or silent switch.'
-            : 'No confirmation from the other phone. Move closer, reduce noise, and try again.',
-          'error',
-          ERROR_NOTICE_MS
-        );
+        setPill('failed');
+        showNotice(T('connectFailed'));
+        els.retry.hidden = false;
       }
       updateComposer();
-      setTimeout(function () {
-        if (session.pendingSends === 0) {
-          restoreStatus();
-        }
-      }, DECODE_HOLD_MS);
     });
   }
 
-  async function onListenToggle() {
-    if (session.pendingSends > 0) {
-      return;
-    }
-    if (listener.isRunning()) {
-      listener.stop();
-      els.listenBtn.textContent = 'Start listening';
-      restoreStatus();
-      showNotice('Listening stopped. Messages can’t be sent or received until you start listening again.', 'info', ERROR_NOTICE_MS);
-    } else {
-      try {
-        await listener.start();
-        els.listenBtn.textContent = 'Stop listening';
-        restoreStatus();
-      } catch (err) {
-        reportError(err);
+  function onFrame(f) {
+    if (f.type === P.TYPE.ACK) {
+      var p = state.pendingAck;
+      if (p && p.seq === f.seq) {
+        state.pendingAck = null;
+        p.resolve(f);
       }
-    }
-    updateComposer();
-  }
-
-  function onLeave() {
-    if (session.pendingSends > 0) {
       return;
     }
-    listener.stop();
-    clearTimeout(decodeTimer);
-    clearTimeout(noticeTimer);
-    pendingAck = null;
-    messages = [];
-    session.active = false;
-    session.connected = false;
-    session.partnerName = '';
-    session.myName = '';
-    session.outSeq = 0;
-    session.lastInSeq = 0;
-    els.input.value = '';
-    els.listenBtn.textContent = 'Stop listening';
-    els.name.value = '';
-    els.notice.hidden = true;
-    renderMessages();
-    updateComposer();
-    showWelcome();
-    setStatus('idle');
+
+    if (f.type === P.TYPE.HELLO) {
+      state.peer = P.decodeText(f.payload) || T('peerDefault');
+      state.sendSeq = 0;
+      state.recvSeq = null;
+      state.connected = true;
+      renderPeer();
+      els.retry.hidden = true;
+      hideNotice();
+      setPill('listening');
+      updateComposer();
+      replyAck(f.seq, P.encodeText(state.name));
+      return;
+    }
+
+    if (f.type === P.TYPE.DATA) {
+      // Duplicate frames (a repeated send after a lost ACK) are acknowledged but not shown again.
+      if (state.recvSeq !== f.seq) {
+        state.recvSeq = f.seq;
+        addMessage('in', P.decodeText(f.payload));
+      }
+      replyAck(f.seq, null);
+    }
   }
 
-  function onInputChange() {
-    enforceLimit();
+  function dispatch(text) {
+    text = (text || '').trim();
+    var bytes = P.encodeText(text);
+    if (!text || state.busy || !state.connected || bytes.length > P.MAX_PAYLOAD) return;
+
+    state.busy = true;
+    els.composer.value = '';
+    var msg = addMessage('out', text);
+    var seq = state.sendSeq;
     updateComposer();
+
+    return sendReliable(P.TYPE.DATA, seq, bytes, function (n) {
+      msg.attempt = n;
+      msg.status = n > 1 ? 'retrying' : 'sending';
+      setPill(n > 1 ? 'retrying' : 'sending');
+      renderMessages();
+    }).then(function (ack) {
+      state.sendSeq ^= 1;
+      msg.status = ack ? 'delivered' : 'failed';
+      state.busy = false;
+      setPill(ack ? 'delivered' : 'failed');
+      renderMessages();
+      updateComposer();
+    });
+  }
+
+  function errorKey(e) {
+    var code = e && e.code;
+    if (code === 'unsupported') return 'errUnsupported';
+    if (code === 'https') return 'errHttps';
+    if (code === 'denied') return 'errDenied';
+    if (code === 'nomic') return 'errNoMic';
+    return 'errMic';
+  }
+
+  function onAllowMic() {
+    els.allowMic.disabled = true;
+    els.permNotice.hidden = true;
+
+    A.init().then(function () {
+      els.allowMic.disabled = false;
+      A.setListener(onFrame);
+      state.messages = [];
+      renderMessages();
+      renderPeer();
+      showScreen('chat');
+      return connect();
+    }, function (e) {
+      els.allowMic.disabled = false;
+      els.permNotice.textContent = T(errorKey(e));
+      els.permNotice.hidden = false;
+    }).catch(function () {});
+  }
+
+  function leave() {
+    A.stop();
+    state.connected = false;
+    state.peer = '';
+    state.busy = false;
+    state.messages = [];
+    state.pendingAck = null;
+    state.sendSeq = 0;
+    state.recvSeq = null;
+    clearTimeout(state.pillTimer);
+    els.composer.value = '';
+    els.retry.hidden = true;
+    setPill('connecting');
+    renderMessages();
+    renderPeer();
+    hideNotice();
+    updateComposer();
+    showScreen('welcome');
   }
 
   function init() {
-    els.form.addEventListener('submit', onConnectSubmit);
-    els.composer.addEventListener('submit', onSendSubmit);
-    els.input.addEventListener('input', onInputChange);
-    els.listenBtn.addEventListener('click', onListenToggle);
-    els.resetBtn.addEventListener('click', onLeave);
-    els.name.addEventListener('input', hideWelcomeNoticeNow);
-    window.addEventListener('pagehide', function () {
-      listener.stop();
+    els.permNotice = document.createElement('p');
+    els.permNotice.className = 'notice';
+    els.permNotice.setAttribute('role', 'alert');
+    els.permNotice.hidden = true;
+    els.allowMic.parentNode.insertBefore(els.permNotice, els.allowMic);
+
+    els.nameInput.addEventListener('input', function () {
+      els.connectBtn.disabled = els.nameInput.value.trim() === '';
     });
 
-    setStatus('idle');
+    els.nameForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var name = P.fitUtf8(els.nameInput.value.trim(), NAME_MAX_BYTES);
+      if (!name) return;
+      state.name = name;
+      showScreen('permission');
+    });
+
+    els.permBack.addEventListener('click', function () { showScreen('welcome'); });
+    els.allowMic.addEventListener('click', onAllowMic);
+    els.leave.addEventListener('click', leave);
+    els.retry.addEventListener('click', function () { connect(); });
+
+    els.composer.addEventListener('input', updateComposer);
+    els.composerForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      dispatch(els.composer.value);
+    });
+
+    document.addEventListener('tonechat:langchange', function () {
+      renderPill();
+      renderMessages();
+      updateComposer();
+    });
+
+    renderPill();
     renderMessages();
     updateComposer();
-
-    if (!A.isSupported()) {
-      showWelcomeNotice('This browser doesn’t support the audio features ToneChat needs. Try the latest Safari on iPhone or Chrome on Android.', 'error');
-      els.connectBtn.disabled = true;
-    }
   }
 
   init();

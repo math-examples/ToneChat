@@ -3,91 +3,82 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#fdf3f5">
-  <meta name="description" content="ToneChat exchanges short text messages between nearby phones using sound. No Wi-Fi, mobile data, Bluetooth, or servers are used to send messages.">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'self' data:; media-src 'none'; base-uri 'none'; form-action 'none'">
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#f8f3f1">
+  <meta name="description" content="ToneChat sends short text messages between nearby phones using sound.">
   <title>ToneChat</title>
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/chat.css">
 </head>
 <body>
-  <noscript>
-    <p class="noscript">ToneChat needs JavaScript to encode and decode sound.</p>
-  </noscript>
-
   <div class="app">
-    <main id="screen-welcome" class="screen screen--welcome">
-      <header class="brand">
-        <p class="brand__mark" aria-hidden="true">&#9834;</p>
-        <h1>ToneChat</h1>
-        <p class="lede">Send short messages to a nearby phone by sound. Your messages never leave the phones in the room: no Wi-Fi, no mobile data, no Bluetooth, and no servers.</p>
-      </header>
+    <header class="topbar">
+      <div class="brand" data-i18n="brand">ToneChat</div>
+      <button id="lang-toggle" class="lang-btn" type="button" data-i18n="langToggle">中文</button>
+    </header>
 
-      <form id="connect-form" class="card" novalidate>
-        <label for="display-name" class="field-label">Your display name</label>
-        <input id="display-name" name="displayName" type="text" autocomplete="nickname" maxlength="24" placeholder="For example, Sam" required>
-        <p class="hint">Up to 24 characters. It is shared only with the phone you connect to, during this session.</p>
-        <div id="welcome-notice" class="notice notice--info" role="status" hidden></div>
-        <button id="connect-btn" class="btn btn--primary btn--block" type="submit">Connect</button>
-      </form>
-
-      <section class="card card--soft" aria-labelledby="mic-heading">
-        <h2 id="mic-heading">About the microphone</h2>
-        <p>ToneChat uses your microphone only to listen for short tones while you chat. Audio is decoded as it arrives and is never recorded or stored. Your browser will ask for permission the first time you connect.</p>
-        <p>Browsers only allow microphone access on <strong>HTTPS</strong> or <strong>localhost</strong>. If the page opens from a file path or plain HTTP, the microphone will not work.</p>
+    <main class="stage">
+      <!-- Welcome -->
+      <section id="screen-welcome" class="screen">
+        <div class="hero">
+          <div class="logo" aria-hidden="true"><span></span><span></span><span></span></div>
+          <h1 data-i18n="welcomeTitle">Say it with sound</h1>
+          <p class="lead" data-i18n="welcomeLead">Send short messages to nearby phones. No Wi-Fi, no data, no Bluetooth.</p>
+        </div>
+        <form id="name-form" class="card">
+          <label for="name-input" class="field-label" data-i18n="nameLabel">Your display name</label>
+          <input id="name-input" class="input" type="text" maxlength="24" autocomplete="nickname"
+                 data-i18n-placeholder="namePlaceholder" required>
+          <button id="connect-btn" class="btn primary" type="submit" disabled data-i18n="connect">Connect</button>
+        </form>
       </section>
 
-      <section class="card card--soft" aria-labelledby="tips-welcome-heading">
-        <h2 id="tips-welcome-heading">Before you start</h2>
-        <ul class="tips-list">
-          <li>Keep the phones about 10 to 30 cm apart, speakers and microphones facing each other.</li>
-          <li>Turn up the volume and check that the ringer or silent switch is not muting sound.</li>
-          <li>Move away from fans, music, and traffic noise.</li>
-          <li>This is a prototype. Messages may need retries, and some phones will work better than others.</li>
-        </ul>
+      <!-- Microphone permission -->
+      <section id="screen-permission" class="screen" hidden>
+        <div class="card">
+          <h2 data-i18n="permTitle">Allow microphone</h2>
+          <p class="body" data-i18n="permBody">ToneChat listens only for sound tones so it can read messages as they arrive.</p>
+          <ul class="points">
+            <li data-i18n="permPoint1">Audio is decoded in real time and never recorded.</li>
+            <li data-i18n="permPoint2">Nothing is saved or uploaded, and messages stay on this phone.</li>
+            <li data-i18n="permPoint3">You can turn the microphone off anytime by leaving the chat.</li>
+          </ul>
+          <button id="allow-mic" class="btn primary" type="button" data-i18n="permAllow">Allow microphone</button>
+          <button id="perm-back" class="btn ghost" type="button" data-i18n="back">Back</button>
+        </div>
       </section>
-    </main>
 
-    <main id="screen-chat" class="screen screen--chat" hidden>
-      <header class="chat-header">
-        <div class="chat-header__who">
-          <p class="eyebrow">Chatting with</p>
-          <h2 id="partner-name">Waiting for a partner</h2>
+      <!-- Chat -->
+      <section id="screen-chat" class="screen screen-chat" hidden>
+        <header class="chat-head">
+          <button id="leave-btn" class="icon-btn" type="button" data-i18n="leave" data-i18n-aria-label="leave">Leave</button>
+          <div class="peer">
+            <p class="peer-label" data-i18n="peerLabel">Chatting with</p>
+            <p id="peer-name" class="peer-name"></p>
+          </div>
+          <span id="pill" class="pill" data-state="connecting" aria-live="polite"></span>
+        </header>
+
+        <p id="notice" class="notice" role="alert" hidden></p>
+        <button id="retry-connect" class="btn ghost small" type="button" data-i18n="retry" hidden>Try again</button>
+
+        <div class="thread">
+          <p id="empty" class="empty" data-i18n="emptyState">Messages appear here. They disappear when you leave the chat.</p>
+          <ol id="messages" class="messages"></ol>
         </div>
-        <p id="status-pill" class="status-pill" data-state="idle" role="status" aria-live="polite">Not connected</p>
-      </header>
 
-      <div id="notice" class="notice notice--info" role="alert" hidden></div>
-
-      <section id="message-list" class="messages" aria-label="Messages"></section>
-
-      <form id="composer" class="composer" novalidate>
-        <label for="composer-input" class="visually-hidden">Message</label>
-        <textarea id="composer-input" rows="2" placeholder="Write a short message" aria-describedby="byte-count"></textarea>
-        <div class="composer__meta">
-          <span id="byte-count">0 / 120 bytes</span>
-        </div>
-        <button id="send-btn" class="btn btn--primary btn--block btn--send" type="submit" disabled>Send by sound</button>
-        <div class="composer__row">
-          <button id="listen-btn" class="btn btn--ghost" type="button">Stop listening</button>
-          <button id="reset-btn" class="btn btn--quiet" type="button">Clear and leave</button>
-        </div>
-      </form>
-
-      <details class="tips">
-        <summary>Tips for a clear signal</summary>
-        <ul class="tips-list">
-          <li>Keep the phones close together and facing each other.</li>
-          <li>Reduce background noise. Quiet rooms work best.</li>
-          <li>Send one message at a time and wait for "Delivered" before sending the next.</li>
-          <li>Keep the screen on and the app in the foreground. Mobile browsers may pause audio in the background.</li>
-        </ul>
-      </details>
+        <form id="composer-form" class="composer">
+          <div class="composer-field">
+            <textarea id="composer" class="input textarea" rows="2"
+                      data-i18n-placeholder="composerPlaceholder" aria-describedby="counter"></textarea>
+            <span id="counter" class="counter"></span>
+          </div>
+          <button id="send-btn" class="btn primary send" type="submit" disabled data-i18n="sendBySound">Send by sound</button>
+        </form>
+      </section>
     </main>
   </div>
 
+  <script src="js/i18n.js" defer></script>
   <script src="js/protocol.js" defer></script>
   <script src="js/audio.js" defer></script>
   <script src="js/app.js" defer></script>

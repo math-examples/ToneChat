@@ -1,400 +1,339 @@
-/*
- * ToneChat audio layer (prototype)
- *
- * Playback: Web Audio oscillators, one tone per symbol, with short fades to limit clicks.
- * Capture:  getUserMedia microphone audio, analysed in real time with the Goertzel algorithm.
- *           Only a rolling window of about one symbol (~80 ms) is held in memory, and it is
- *           overwritten continuously. Nothing is recorded or stored.
- *
- * Detection pipeline:
- *   1. search:  every hop, measure the SYNC tone over the last symbol-length window.
- *   2. refine:  once the SYNC tone is detected, sample it every few samples and pick the
- *               earliest window that is fully inside the preamble (onset estimate).
- *   3. data:    at each symbol boundary, pick the strongest of the 16 data tones.
- *               Symbols go to the protocol parser, which checks framing and CRC.
- */
 (function () {
   'use strict';
 
   var NS = (window.ToneChat = window.ToneChat || {});
-  var P = NS.Protocol;
+  var P = NS.protocol;
 
-  var TONE_LEVEL = 0.5;
-  var EDGE_S = 0.005;
-  var START_LEAD_S = 0.08;
-  var SYNC_THRESHOLD = 0.012;   // minimum Goertzel amplitude for the SYNC tone (0..1 scale)
-  var DATA_THRESHOLD = 0.010;   // minimum amplitude for a data tone
-  var DATA_RATIO = 1.5;         // strongest tone must beat the runner-up by this factor
-  var HOP_DIVISOR = 32;         // search every symbol/32 (about 2.5 ms)
-  var REFINE_STEP = 8;          // samples between refinement measurements
-  var PLATEAU = 0.97;           // fraction of peak amplitude that counts as "fully inside"
+  var SYMBOL_S = P.SYMBOL_MS / 1000;
+  var AMP = 0.6;
+  var TAIL_MS = 250;        // silence after our own tones before listening again
+  var DOMINANCE = 0.6;      // dominant tone must hold at least 60% of total energy
+  var MIN_POWER = 5e-6;     // estimated energy floor (tune on real devices)
+  var HUNT = 0;
+  var DATA = 1;
 
   var ctx = null;
+  var stream = null;
+  var source = null;
+  var proc = null;
+  var muteOut = null;
+  var ready = false;
+  var listener = null;
+
+  var sr = 48000;
+  var SYM = 3840;
+  var HALF = 1920;
+  var HOP = 480;
+  var CAP = 0;
+  var ring = null;
+  var total = 0;
+
+  var state = HUNT;
+  var nextEval = 0;
+  var syncRun = 0;
+  var syncS = null;
+  var dataStart = 0;
+  var k = 0;
+  var nibbles = [];
+  var rx = [];
+
+  var muted = false;
+  var pending = 0;
+  var queue = Promise.resolve();
 
   function makeError(code) {
-    var err = new Error(code);
-    err.code = code;
-    return err;
+    var e = new Error(code);
+    e.code = code;
+    return e;
   }
 
-  function isSupported() {
-    return !!(
-      (window.AudioContext || window.webkitAudioContext) &&
-      navigator.mediaDevices &&
-      navigator.mediaDevices.getUserMedia &&
-      window.TextEncoder &&
-      window.TextDecoder
-    );
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
-  /* Must be called synchronously inside a user gesture (for example, the Connect click). */
-  function getContext() {
-    if (!ctx) {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) {
-        return null;
-      }
-      ctx = new AC();
+  function micErrorCode(e) {
+    var name = e && e.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') return 'denied';
+    if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'nomic';
+    return 'mic';
+  }
+
+  function teardown() {
+    try {
+      if (proc) { proc.onaudioprocess = null; proc.disconnect(); }
+      if (source) source.disconnect();
+      if (muteOut) muteOut.disconnect();
+    } catch (e) { /* already disconnected */ }
+    if (stream) {
+      stream.getTracks().forEach(function (track) { track.stop(); });
     }
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      ctx.resume();
+    if (ctx) {
+      ctx.close().catch(function () {});
     }
-    return ctx;
+    ctx = null;
+    stream = null;
+    source = null;
+    proc = null;
+    muteOut = null;
+    ring = null;
+    ready = false;
+    muted = false;
+    pending = 0;
+    queue = Promise.resolve();
   }
 
-  function coefficientsFor(freqs, sampleRate) {
-    return freqs.map(function (f) {
-      return 2 * Math.cos((2 * Math.PI * f) / sampleRate);
+  function resetHunt(nextPos) {
+    state = HUNT;
+    syncRun = 0;
+    syncS = null;
+    nibbles = [];
+    rx = [];
+    nextEval = nextPos;
+  }
+
+  function setupDecoder() {
+    sr = ctx.sampleRate;
+    SYM = Math.round(sr * P.SYMBOL_MS / 1000);
+    HALF = Math.round(SYM / 2);
+    HOP = Math.round(sr * 0.01);
+    CAP = SYM * 8;
+    ring = new Float32Array(CAP);
+    total = 0;
+
+    source = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(4096, 1, 1);
+    muteOut = ctx.createGain();
+    muteOut.gain.value = 0;   // keeps the processor running without playing the mic
+
+    proc.onaudioprocess = function (ev) {
+      onAudio(ev.inputBuffer.getChannelData(0));
+    };
+    source.connect(proc);
+    proc.connect(muteOut);
+    muteOut.connect(ctx.destination);
+
+    resetHunt(SYM);
+  }
+
+  function init() {
+    if (ready) return Promise.resolve();
+
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return Promise.reject(makeError('unsupported'));
+    }
+    if (window.isSecureContext === false) {
+      return Promise.reject(makeError('https'));
+    }
+
+    // Start the permission request synchronously, inside the user's tap.
+    var micPromise = navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    ctx = new AC();
+
+    return micPromise.then(function (s) {
+      stream = s;
+      return ctx.resume();
+    }, function (e) {
+      throw makeError(micErrorCode(e));
+    }).then(function () {
+      setupDecoder();
+      ready = true;
+    }, function (e) {
+      teardown();
+      throw (e && e.code) ? e : makeError('mic');
     });
   }
 
-  /*
-   * Goertzel amplitude for each coefficient over a circular buffer.
-   * `start` is the index of the oldest sample; the buffer length is the window length.
-   */
-  function analyse(ring, start, coeffs, out) {
-    var len = ring.length;
-    for (var f = 0; f < coeffs.length; f++) {
-      var c = coeffs[f];
+  function setListener(fn) {
+    listener = typeof fn === 'function' ? fn : null;
+  }
+
+  // Goertzel power of each of the 17 tones over the 80 ms window ending at `end`.
+  function powers(end) {
+    var out = new Float64Array(17);
+    var start = end - SYM;
+    for (var t = 0; t < 17; t++) {
+      var c = 2 * Math.cos(2 * Math.PI * P.FREQS[t] / sr);
       var s1 = 0;
       var s2 = 0;
-      var idx = start;
-      for (var j = 0; j < len; j++) {
-        var s0 = ring[idx] + c * s1 - s2;
+      for (var i = 0; i < SYM; i++) {
+        var s0 = ring[(start + i) % CAP] + c * s1 - s2;
         s2 = s1;
         s1 = s0;
-        idx++;
-        if (idx === len) {
-          idx = 0;
-        }
       }
-      var power = s1 * s1 + s2 * s2 - c * s1 * s2;
-      out[f] = (2 * Math.sqrt(power > 0 ? power : 0)) / len;
+      out[t] = (s1 * s1 + s2 * s2 - c * s1 * s2) / (SYM * SYM);
     }
     return out;
   }
 
-  /* Plays a list of symbols (SYNC or 0..15). Resolves when playback has finished. */
-  function playSymbols(symbols) {
-    return new Promise(function (resolve, reject) {
-      var context = getContext();
-      if (!context) {
-        reject(makeError('unsupported'));
+  // Returns the symbol index (0..16) if one tone clearly dominates, otherwise -1.
+  function classify(p) {
+    var sum = 0;
+    var best = 0;
+    var idx = -1;
+    for (var i = 0; i < 17; i++) {
+      sum += p[i];
+      if (p[i] > best) { best = p[i]; idx = i; }
+    }
+    if (sum < MIN_POWER || best < sum * DOMINANCE) return -1;
+    return idx;
+  }
+
+  function enterData() {
+    state = DATA;
+    dataStart = syncS + P.PREAMBLE_SYMBOLS * SYM;
+    k = 0;
+    nibbles = [];
+    rx = [];
+  }
+
+  // Searches for the SYNC preamble. Works on windows ending at position e.
+  function hunt(e) {
+    if (syncS !== null) {
+      var chkEnd = syncS + (P.PREAMBLE_SYMBOLS - 1) * SYM + HALF;
+      if (e >= chkEnd) {
+        if (classify(powers(chkEnd)) === P.SYNC_SYMBOL) {
+          enterData();
+        } else {
+          syncS = null;
+          syncRun = 0;
+        }
         return;
       }
-      if (context.state === 'suspended') {
-        reject(makeError('suspended'));
+    }
+
+    var c = classify(powers(e));
+    if (c === P.SYNC_SYMBOL) {
+      syncRun += 1;
+      if (syncRun === 3 && syncS === null) {
+        // The first SYNC-dominant window ends roughly half a symbol after the preamble starts.
+        syncS = (e - 2 * HOP) - HALF;
+      }
+    } else {
+      syncRun = 0;
+    }
+  }
+
+  // Decodes the symbol whose window ends at e while in the DATA state.
+  function dataStep(e) {
+    var c = classify(powers(e));
+    k += 1;
+
+    if (c < 0 || c === P.SYNC_SYMBOL) {
+      resetHunt(e + HOP);
+      return;
+    }
+
+    nibbles.push(c);
+    if (nibbles.length < 2) return;
+
+    rx.push((nibbles[0] << 4) | nibbles[1]);
+    nibbles = [];
+
+    if (rx.length === P.HEADER_LEN) {
+      var len = rx[3];
+      if (rx[0] !== P.MAGIC || len > P.MAX_PAYLOAD || !P.isValidType(rx[1])) {
+        resetHunt(e + HOP);
         return;
       }
-      var dur = P.SYMBOL_MS / 1000;
-      var start = context.currentTime + START_LEAD_S;
+    }
+
+    if (rx.length >= P.HEADER_LEN && rx.length === P.HEADER_LEN + rx[3] + P.CRC_LEN) {
+      var frame = P.parseFrame(Uint8Array.from(rx));
+      resetHunt(e + HOP);
+      if (frame && listener) listener(frame);
+    }
+  }
+
+  function run() {
+    while (!muted && ctx) {
+      if (state === HUNT) {
+        if (nextEval > total) break;
+        hunt(nextEval);
+        nextEval += HOP;
+      } else {
+        var e = dataStart + (k + 1) * SYM;
+        if (e > total) break;
+        dataStep(e);
+      }
+    }
+  }
+
+  function onAudio(input) {
+    var n = input.length;
+    for (var i = 0; i < n; i++) {
+      ring[(total + i) % CAP] = input[i];
+    }
+    total += n;
+    if (muted) return;
+    run();
+  }
+
+  // Plays one frame as tones. Resolves once the tones have finished playing.
+  function play(frameBytes) {
+    if (!ctx) return Promise.reject(makeError('notready'));
+    return ctx.resume().then(function () {
+      if (!ctx) throw makeError('notready');
+
+      var symbols = P.buildSymbols(frameBytes);
+      var start = ctx.currentTime + 0.1;
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+
+      osc.type = 'sine';
+      gain.gain.setValueAtTime(0, start);
 
       for (var i = 0; i < symbols.length; i++) {
-        var t = start + i * dur;
-        var osc = context.createOscillator();
-        var gain = context.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(P.symbolFrequency(symbols[i]), t);
-        gain.gain.setValueAtTime(0, t);
-        gain.gain.linearRampToValueAtTime(TONE_LEVEL, t + EDGE_S);
-        gain.gain.setValueAtTime(TONE_LEVEL, t + dur - EDGE_S);
-        gain.gain.linearRampToValueAtTime(0, t + dur);
-        osc.connect(gain);
-        gain.connect(context.destination);
-        osc.start(t);
-        osc.stop(t + dur + 0.01);
+        var t0 = start + i * SYMBOL_S;
+        var t1 = t0 + SYMBOL_S;
+        osc.frequency.setValueAtTime(P.FREQS[symbols[i]], t0);
+        gain.gain.setValueAtTime(0, t0);
+        gain.gain.linearRampToValueAtTime(AMP, t0 + 0.004);
+        gain.gain.setValueAtTime(AMP, t1 - 0.004);
+        gain.gain.linearRampToValueAtTime(0, t1);
       }
 
-      var waitMs = (start + symbols.length * dur - context.currentTime) * 1000 + 80;
-      setTimeout(resolve, Math.max(0, waitMs));
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + symbols.length * SYMBOL_S + 0.05);
+
+      var ms = (start - ctx.currentTime + symbols.length * SYMBOL_S) * 1000;
+      return sleep(Math.max(0, ms));
     });
   }
 
-  function createListener(options) {
-    var onFrame = options.onFrame || function () {};
-    var onDecodeError = options.onDecodeError || function () {};
+  // Transmits one frame. Listening is muted until playback and a short tail have finished.
+  function send(frameBytes) {
+    if (!ready) return Promise.reject(makeError('notready'));
 
-    var stream = null;
-    var source = null;
-    var processor = null;
-    var mute = null;
-    var running = false;
-    var paused = false;
+    pending += 1;
+    muted = true;
 
-    var sr = 0;
-    var T = 0;
-    var hop = 1;
-    var ring = null;
-    var w = 0;
-    var filled = 0;
-    var n = 0;
-    var syncCoeffs = null;
-    var dataCoeffs = null;
-    var scratch1 = null;
-    var scratch16 = null;
-    var refBuf = null;
-    var refCount = 0;
-    var refStart = 0;
-    var state = 'search';
-    var nextBoundary = 0;
-    var parser = P.createParser();
+    var job = queue.then(function () { return play(frameBytes); });
+    queue = job.then(function () { return sleep(TAIL_MS); }, function () { return sleep(TAIL_MS); });
 
-    function resetDetector() {
-      state = 'search';
-      filled = 0;
-      w = 0;
-      n = 0;
-      refCount = 0;
-      parser.reset();
-    }
-
-    function syncAmplitude() {
-      return analyse(ring, w, syncCoeffs, scratch1)[0];
-    }
-
-    function recordRefine(amp) {
-      refBuf[refCount] = amp;
-      refCount++;
-    }
-
-    function finishRefine() {
-      var max = 0;
-      for (var k = 0; k < refCount; k++) {
-        if (refBuf[k] > max) {
-          max = refBuf[k];
-        }
+    return queue.then(function () {
+      pending = Math.max(0, pending - 1);
+      if (pending === 0 && ready) {
+        resetHunt(total + SYM);
+        muted = false;
       }
-      var idx = 0;
-      while (idx < refCount - 1 && refBuf[idx] < PLATEAU * max) {
-        idx++;
-      }
-      var windowEnd = refStart + idx * REFINE_STEP;
-      var onset = windowEnd - (T - 1);
-      state = 'data';
-      nextBoundary = onset + (P.PREAMBLE_SYMBOLS + 1) * T - 1;
-      parser.reset();
-    }
-
-    function abortFrame(reason) {
-      resetDetector();
-      onDecodeError(reason);
-    }
-
-    function decodeSymbol() {
-      analyse(ring, w, dataCoeffs, scratch16);
-      var best = -1;
-      var bestAmp = 0;
-      var second = 0;
-      for (var k = 0; k < scratch16.length; k++) {
-        var a = scratch16[k];
-        if (a > bestAmp) {
-          second = bestAmp;
-          bestAmp = a;
-          best = k;
-        } else if (a > second) {
-          second = a;
-        }
-      }
-      if (bestAmp < DATA_THRESHOLD || bestAmp < DATA_RATIO * second) {
-        abortFrame('symbol');
-        return;
-      }
-      var res = parser.pushSymbol(best);
-      if (!res) {
-        return;
-      }
-      if (res.error) {
-        abortFrame(res.error);
-        return;
-      }
-      resetDetector();
-      onFrame(res.frame);
-    }
-
-    function processSample(x) {
-      ring[w] = x;
-      w = (w + 1) % T;
-      if (filled < T) {
-        filled++;
-      }
-      var idx = n;
-      n++;
-      if (filled < T) {
-        return;
-      }
-
-      if (state === 'search') {
-        if (idx % hop === 0) {
-          var a = syncAmplitude();
-          if (a >= SYNC_THRESHOLD) {
-            state = 'refine';
-            refStart = idx;
-            refCount = 0;
-            recordRefine(a);
-          }
-        }
-      } else if (state === 'refine') {
-        if ((idx - refStart) % REFINE_STEP === 0) {
-          recordRefine(syncAmplitude());
-        }
-        if (idx - refStart >= T) {
-          finishRefine();
-        }
-      } else if (state === 'data' && idx === nextBoundary) {
-        nextBoundary += T;
-        decodeSymbol();
-      }
-    }
-
-    function onAudio(event) {
-      if (paused) {
-        return;
-      }
-      var input = event.inputBuffer.getChannelData(0);
-      for (var i = 0; i < input.length; i++) {
-        processSample(input[i]);
-      }
-    }
-
-    async function start() {
-      if (running) {
-        return;
-      }
-      if (!window.isSecureContext) {
-        throw makeError('insecure');
-      }
-      if (!isSupported()) {
-        throw makeError('unsupported');
-      }
-      var context = getContext();
-      if (!context) {
-        throw makeError('unsupported');
-      }
-
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false
-          }
-        });
-      } catch (err) {
-        var denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
-        throw makeError(denied ? 'denied' : 'nomic');
-      }
-
-      if (context.state === 'suspended' && typeof context.resume === 'function') {
-        try {
-          await context.resume();
-        } catch (e) {
-          // Playback may still work; capture will report problems if it does not.
-        }
-      }
-
-      sr = context.sampleRate;
-      T = Math.round((sr * P.SYMBOL_MS) / 1000);
-      hop = Math.max(1, Math.floor(T / HOP_DIVISOR));
-      ring = new Float32Array(T);
-      scratch1 = new Float64Array(1);
-      scratch16 = new Float64Array(P.dataFrequencies().length);
-      refBuf = new Float64Array(Math.floor(T / REFINE_STEP) + 2);
-      syncCoeffs = coefficientsFor([P.SYNC_FREQ], sr);
-      dataCoeffs = coefficientsFor(P.dataFrequencies(), sr);
-
-      source = context.createMediaStreamSource(stream);
-      processor = context.createScriptProcessor(4096, 1, 1);
-      mute = context.createGain();
-      mute.gain.value = 0;
-      processor.onaudioprocess = onAudio;
-      source.connect(processor);
-      processor.connect(mute);
-      mute.connect(context.destination);
-
-      resetDetector();
-      paused = false;
-      running = true;
-    }
-
-    function stop() {
-      running = false;
-      paused = false;
-      if (processor) {
-        processor.onaudioprocess = null;
-        try {
-          processor.disconnect();
-        } catch (e) {
-          // Already disconnected.
-        }
-      }
-      if (source) {
-        try {
-          source.disconnect();
-        } catch (e) {
-          // Already disconnected.
-        }
-      }
-      if (mute) {
-        try {
-          mute.disconnect();
-        } catch (e) {
-          // Already disconnected.
-        }
-      }
-      if (stream) {
-        stream.getTracks().forEach(function (track) {
-          track.stop();
-        });
-      }
-      processor = null;
-      source = null;
-      mute = null;
-      stream = null;
-    }
-
-    return {
-      start: start,
-      stop: stop,
-      pause: function () {
-        paused = true;
-      },
-      resume: function () {
-        if (running) {
-          resetDetector();
-        }
-        paused = false;
-      },
-      isRunning: function () {
-        return running;
-      }
-    };
+    });
   }
 
-  NS.Audio = {
-    isSupported: isSupported,
-    getContext: getContext,
-    playSymbols: playSymbols,
-    createListener: createListener
-  };
+  function stop() {
+    listener = null;
+    teardown();
+  }
+
+  NS.audio = Object.freeze({
+    init: init,
+    setListener: setListener,
+    send: send,
+    stop: stop,
+    isReady: function () { return ready; }
+  });
 })();
